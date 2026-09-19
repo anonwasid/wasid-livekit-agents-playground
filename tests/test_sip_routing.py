@@ -48,7 +48,7 @@ async def test_routing_matrix_with_individual_rule():
     rule.rule = rule_obj
 
     # Mock room_config with canonical agent
-    agent_dispatch = MagicMock(agent_name="wasid-ai-automation-master", metadata='{"tenant": "WAS12345678"}')
+    agent_dispatch = MagicMock(agent_name="wasid-ai-automation-master", metadata='{"tenant": "TAAX454779732"}')
     room_config = MagicMock(agents=[agent_dispatch])
     rule.room_config = room_config
 

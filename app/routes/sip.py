@@ -103,7 +103,7 @@ async def api_create_outbound_sip_call(
     if payload.agent_name:
         target_agent = payload.agent_name.strip()
     else:
-        target_agent = CANONICAL_MASTER_AGENT if tenant_id in ("wasid-hq", "WAS12345678", "ADMIN") else CANONICAL_CUSTOMER_AGENT
+        target_agent = CANONICAL_MASTER_AGENT if tenant_id in ("wasid-hq", "TAAX454779732", "ADMIN") else CANONICAL_CUSTOMER_AGENT
 
     # 7. Merge trusted outbound context & verification state
     enriched_context: Dict[str, Any] = dict(payload.call_context or {})

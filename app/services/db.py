@@ -867,7 +867,7 @@ class TelephonyDatabase:
 
             for rec in expired_recs:
                 obj_key = rec.storage_object_key
-                if obj_key and storage_r2.is_configured():
+                if obj_key and storage_r2.is_configured:
                     try:
                         await storage_r2.delete_object(obj_key)
                         await storage_r2.delete_object(f"{obj_key}.mp3")
@@ -1057,7 +1057,7 @@ class TelephonyDatabase:
         if not tenant_id:
             return None
         tid_clean = tenant_id.strip()
-        if tid_clean in ("wasid-hq", "WAS12345678", "ADMIN"):
+        if tid_clean in ("wasid-hq", "TAAX454779732", "ADMIN"):
             return "+918065355408"
 
         await self.init_db()
@@ -1154,7 +1154,7 @@ class TelephonyDatabase:
 
                     # Cross-tenant check
                     if tid != lead_tenant and tid.upper() != lead_tenant.upper():
-                        if not (is_admin_override and tid in ("wasid-hq", "WAS12345678", "ADMIN")):
+                        if not (is_admin_override and tid in ("wasid-hq", "TAAX454779732", "ADMIN")):
                             return {
                                 "allowed": False,
                                 "status": "tenant_mismatch",
@@ -1196,7 +1196,7 @@ class TelephonyDatabase:
                         mem_name = str(row[2] or "Member")
 
                         if tid != mem_tenant and tid.upper() != mem_tenant.upper():
-                            if not (is_admin_override and tid in ("wasid-hq", "WAS12345678", "ADMIN")):
+                            if not (is_admin_override and tid in ("wasid-hq", "TAAX454779732", "ADMIN")):
                                 return {
                                     "allowed": False,
                                     "status": "tenant_mismatch",
@@ -1244,7 +1244,7 @@ class TelephonyDatabase:
                         l_tenant = str(row_l[1] or "")
                         l_name = str(row_l[2] or "Lead")
                         if tid != l_tenant and tid.upper() != l_tenant.upper():
-                            if not (is_admin_override and tid in ("wasid-hq", "WAS12345678", "ADMIN")):
+                            if not (is_admin_override and tid in ("wasid-hq", "TAAX454779732", "ADMIN")):
                                 return {
                                     "allowed": False,
                                     "status": "tenant_mismatch",
@@ -1269,7 +1269,7 @@ class TelephonyDatabase:
                         m_tenant = str(row_m[1] or "")
                         m_name = str(row_m[2] or "Member")
                         if tid != m_tenant and tid.upper() != m_tenant.upper():
-                            if not (is_admin_override and tid in ("wasid-hq", "WAS12345678", "ADMIN")):
+                            if not (is_admin_override and tid in ("wasid-hq", "TAAX454779732", "ADMIN")):
                                 return {
                                     "allowed": False,
                                     "status": "tenant_mismatch",
@@ -1286,7 +1286,7 @@ class TelephonyDatabase:
                         }
 
                     # If phone is not registered under any tenant
-                    if tid in ("wasid-hq", "WAS12345678", "ADMIN") or is_admin_override:
+                    if tid in ("wasid-hq", "TAAX454779732", "ADMIN") or is_admin_override:
                         # WASID Admin is authorized for platform / test destinations
                         return {
                             "allowed": True,

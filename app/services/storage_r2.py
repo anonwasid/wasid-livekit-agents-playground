@@ -51,9 +51,8 @@ class StorageR2Service:
         self.host = parsed.netloc
 
     @property
-    def is_configured(self) -> _CallableBool:
-        configured = bool(self.access_key and self.secret_key and self.endpoint and self.bucket)
-        return _CallableBool(1 if configured else 0)
+    def is_configured(self) -> bool:
+        return bool(self.access_key and self.secret_key and self.endpoint and self.bucket)
 
 
     def _sign(self, key: bytes, msg: str) -> bytes:

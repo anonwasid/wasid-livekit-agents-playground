@@ -34,14 +34,14 @@ async def test_outbound_target_ownership_cross_tenant_rejected(test_client):
         new=AsyncMock(return_value={
             "allowed": False,
             "status": "tenant_mismatch",
-            "error": "TENANT_TARGET_MISMATCH: Contact belongs to tenant 'ALS12345678', not 'FIT12345678'.",
-            "target_tenant": "ALS12345678"
+            "error": "TENANT_TARGET_MISMATCH: Contact belongs to tenant 'TBMM425868883', not 'TYON268696498'.",
+            "target_tenant": "TBMM425868883"
         })
     ):
         resp = client.post(
             "/api/v1/sip/outbound-call",
             json={
-                "tenant_id": "FIT12345678",
+                "tenant_id": "TYON268696498",
                 "sip_call_to": "+97143435333",
                 "contact_id": "cnt_alsafadi_01"
             }
@@ -61,13 +61,13 @@ async def test_outbound_target_ownership_unregistered_rejected(test_client):
         new=AsyncMock(return_value={
             "allowed": False,
             "status": "unregistered_target",
-            "error": "UNREGISTERED_TARGET: Phone '+971509999999' is not registered under tenant 'FIT12345678'."
+            "error": "UNREGISTERED_TARGET: Phone '+971509999999' is not registered under tenant 'TYON268696498'."
         })
     ):
         resp = client.post(
             "/api/v1/sip/outbound-call",
             json={
-                "tenant_id": "FIT12345678",
+                "tenant_id": "TYON268696498",
                 "sip_call_to": "+971509999999"
             }
         )
@@ -85,7 +85,7 @@ async def test_outbound_duplicate_call_protection_rejected(test_client):
         "check_active_call_exists",
         new=AsyncMock(return_value={
             "call_id": "call_active_123",
-            "tenant_id": "FIT12345678",
+            "tenant_id": "TYON268696498",
             "callee_did": "+97141234567",
             "status": "active"
         })
@@ -93,7 +93,7 @@ async def test_outbound_duplicate_call_protection_rejected(test_client):
         resp = client.post(
             "/api/v1/sip/outbound-call",
             json={
-                "tenant_id": "FIT12345678",
+                "tenant_id": "TYON268696498",
                 "sip_call_to": "+97141234567",
                 "lead_id": "lead_fit_01"
             }
@@ -120,7 +120,7 @@ async def test_outbound_verified_target_success_and_did_selection(test_client):
             "target_id": "lead_fit_01",
             "customer_name": "FitZone Member",
             "phone": "+971501112233",
-            "tenant_id": "FIT12345678"
+            "tenant_id": "TYON268696498"
         })
     ), patch.object(
         telephony_db,
@@ -134,7 +134,7 @@ async def test_outbound_verified_target_success_and_did_selection(test_client):
         resp = client.post(
             "/api/v1/sip/outbound-call",
             json={
-                "tenant_id": "FIT12345678",
+                "tenant_id": "TYON268696498",
                 "lead_id": "lead_fit_01",
                 "sip_call_to": "+971501112233"
             }
@@ -142,7 +142,7 @@ async def test_outbound_verified_target_success_and_did_selection(test_client):
         assert resp.status_code == status.HTTP_200_OK
         data = resp.json()
         assert data["success"] is True
-        assert data["tenant_id"] == "FIT12345678"
+        assert data["tenant_id"] == "TYON268696498"
         assert data["agent_name"] == "wasid-customer-master"
         assert data["verification_state"] == "OUTBOUND_VERIFIED"
         assert data["caller_did"] == "+97141234567"
@@ -151,7 +151,7 @@ async def test_outbound_verified_target_success_and_did_selection(test_client):
 
 @pytest.mark.asyncio
 async def test_outbound_wasid_admin_ad_hoc_calling(test_client):
-    """Verify WASID Admin (WAS12345678) can call authorized prospects with Admin DID +918065355408."""
+    """Verify WASID Admin (TAAX454779732) can call authorized prospects with Admin DID +918065355408."""
     client, mock_lk = test_client
 
     with patch.object(
@@ -166,7 +166,7 @@ async def test_outbound_wasid_admin_ad_hoc_calling(test_client):
             "target_type": "admin_ad_hoc",
             "customer_name": "Enterprise Prospect",
             "phone": "+918009128306",
-            "tenant_id": "WAS12345678"
+            "tenant_id": "TAAX454779732"
         })
     ), patch.object(
         telephony_db,
@@ -180,7 +180,7 @@ async def test_outbound_wasid_admin_ad_hoc_calling(test_client):
         resp = client.post(
             "/api/v1/sip/outbound-call",
             json={
-                "tenant_id": "WAS12345678",
+                "tenant_id": "TAAX454779732",
                 "sip_call_to": "+918009128306",
                 "is_admin_override": True
             }
@@ -188,6 +188,6 @@ async def test_outbound_wasid_admin_ad_hoc_calling(test_client):
         assert resp.status_code == status.HTTP_200_OK
         data = resp.json()
         assert data["success"] is True
-        assert data["tenant_id"] == "WAS12345678"
+        assert data["tenant_id"] == "TAAX454779732"
         assert data["agent_name"] == "wasid-ai-automation-master"
         assert data["caller_did"] == "+918065355408"
