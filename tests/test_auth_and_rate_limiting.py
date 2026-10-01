@@ -131,3 +131,35 @@ def test_successful_login_and_logout_flow():
     recheck_resp = client.get("/agents", headers={"Accept": "text/html"})
     assert recheck_resp.status_code == 307
     assert recheck_resp.headers["location"] == "/login?next=/agents"
+
+
+def test_persistent_rate_limiting_across_restart(tmp_path):
+    """Verify failed login attempt counter and lockout persist across restarts via SQLite."""
+    from app.security.basic_auth import PersistentLoginLockout
+    test_db = str(tmp_path / "test_lockout.db")
+    store1 = PersistentLoginLockout(db_path=test_db)
+    
+    test_ip = "192.0.2.42"
+    # Record 4 failed attempts
+    for _ in range(4):
+        store1.record_failed_attempt(test_ip)
+    
+    allowed, _ = store1.check_rate_limit(test_ip)
+    assert allowed is True
+
+    # Simulate container restart: instantiate a new store pointing to the same DB
+    store2 = PersistentLoginLockout(db_path=test_db)
+    # Active attempts must survive
+    assert len(store2.get_active_attempts(test_ip)) == 4
+    
+    # 5th failed attempt triggers lockout
+    store2.record_failed_attempt(test_ip)
+    allowed, seconds_left = store2.check_rate_limit(test_ip)
+    assert allowed is False
+    assert seconds_left > 0
+
+    # Simulate another restart: lockout remains in effect
+    store3 = PersistentLoginLockout(db_path=test_db)
+    allowed, seconds_left = store3.check_rate_limit(test_ip)
+    assert allowed is False
+    assert seconds_left > 0
