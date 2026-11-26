@@ -31,13 +31,18 @@ async def _supervise_recordings_loop():
             rooms, _ = await lk.list_all_rooms()
             active_room_names = {getattr(r, "name", "") for r in rooms}
 
-            # 1. Check for any unrecorded SIP calls
+            # 1. Check for any unrecorded SIP calls (entitlement-gated inside auto_start_room_recording)
             for rname in active_room_names:
                 if rname.startswith("sip-in-") or rname.startswith("call-out-") or rname.startswith("sip-out-"):
                     existing = await telephony_db.get_recording_by_room(rname)
                     if not existing or existing.get("status") not in ("recording", "completed"):
-                        logger.info("Supervisor detected unrecorded active call room %s. Starting auto-recording...", rname)
-                        await auto_start_room_recording(rname, lk)
+                        rec_id = await auto_start_room_recording(rname, lk)
+                        if rec_id:
+                            logger.info(
+                                "Supervisor started 2-way audio recording %s for room %s",
+                                rec_id,
+                                rname,
+                            )
 
             # 2. Check for finalized recordings whose rooms have closed
             active_recs = await telephony_db.list_recordings(status="recording", limit=100)

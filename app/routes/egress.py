@@ -114,7 +114,12 @@ async def stream_recording(
 
     # Determine stream key and appropriate media_type
     stream_key = object_key
-    media_type = "audio/mpeg" if object_key.endswith(".mp3") else "audio/mp4"
+    if object_key.endswith(".mp3"):
+        media_type = "audio/mpeg"
+    elif object_key.endswith(".ogg"):
+        media_type = "audio/ogg"
+    else:
+        media_type = "audio/mp4"
 
     # If cached MP3 is already available, prefer MP3 for best compatibility
     if not object_key.endswith(".mp3"):
@@ -331,7 +336,7 @@ async def stop_egress(
 
 @router.get("/api/v1/transcriptions")
 async def get_transcriptions_api(
-    tenant_id: Optional[str] = Query(None, description="Filter by tenant ID (e.g. ADMIN)"),
+    tenant_id: Optional[str] = Query(None, description="Filter by tenant ID (e.g. TAAX454779732)"),
     did_number: Optional[str] = Query(None, description="Filter by DID number (+918065355408)"),
     phone_number: Optional[str] = Query(None, description="Filter by caller or recipient phone number"),
     date: Optional[str] = Query(None, description="Filter by date string (YYYY-MM-DD)"),
@@ -392,7 +397,7 @@ async def get_recording_transcript(recording_id: str):
 
     return {
         "recording_id": recording_id,
-        "tenant_id": rec.get("tenant_id") or "ADMIN",
+        "tenant_id": rec.get("tenant_id") or "TAAX454779732",
         "caller_number": rec.get("caller_number"),
         "callee_number": rec.get("callee_number") or rec.get("did_number"),
         "direction": rec.get("direction"),
@@ -412,7 +417,7 @@ async def download_recording_transcript(recording_id: str):
 
     transcript_text = rec.get("transcription") or "No transcription available."
     direction = (rec.get("direction") or "call").upper()
-    tenant = rec.get("tenant_id") or "ADMIN"
+    tenant = rec.get("tenant_id") or "TAAX454779732"
     caller = rec.get("caller_number") or "Unknown"
     callee = rec.get("callee_number") or rec.get("did_number") or "+918065355408"
     duration = rec.get("duration_seconds", 0)

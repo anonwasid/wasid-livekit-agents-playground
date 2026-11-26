@@ -18,15 +18,16 @@ logger = logging.getLogger(__name__)
 import tempfile
 import os
 
-async def transcode_to_mp3(audio_bytes: bytes) -> bytes:
-    """Transcode raw audio bytes (e.g. M4A / AAC) to MP3 using ffmpeg via temp files for seekability."""
+async def transcode_to_mp3(audio_bytes: bytes, source_ext: str = ".ogg") -> bytes:
+    """Transcode raw audio bytes (e.g. OGG/Opus or M4A/AAC) to MP3 using ffmpeg via temp files."""
     ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
+    ext = source_ext if source_ext.startswith(".") else f".{source_ext}"
 
-    # M4A / MP4 demuxing requires seekable file handles
+    # Container demuxing requires seekable file handles
     loop = asyncio.get_running_loop()
 
     def _sync_transcode() -> bytes:
-        with tempfile.NamedTemporaryFile(suffix=".m4a", delete=False) as in_f, \
+        with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as in_f, \
              tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as out_f:
             in_path = in_f.name
             out_path = out_f.name
@@ -98,7 +99,8 @@ async def ensure_mp3_in_r2(object_key: str) -> Optional[str]:
 
         # Transcode to MP3
         logger.info("Transcoding %d bytes of %s to MP3...", len(raw_bytes), object_key)
-        mp3_bytes = await transcode_to_mp3(raw_bytes)
+        src_ext = os.path.splitext(object_key)[1] or ".ogg"
+        mp3_bytes = await transcode_to_mp3(raw_bytes, source_ext=src_ext)
 
         # Upload MP3 back to R2
         uploaded = await storage_r2.put_object_bytes(

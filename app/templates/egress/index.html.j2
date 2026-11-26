@@ -219,8 +219,8 @@
                     {% for rec in recordings %}
                     <tr>
                         <td>
-                            {% if rec.tenant_id == 'ADMIN' or not rec.tenant_id %}
-                            <span class="badge" style="background-color: rgba(59, 130, 246, 0.15); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.3); font-weight: 600;">ADMIN</span>
+                            {% if rec.tenant_id in ('TAAX454779732', 'ADMIN', 'wasid-hq') or not rec.tenant_id %}
+                            <span class="badge" style="background-color: rgba(59, 130, 246, 0.15); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.3); font-weight: 600;">{{ rec.tenant_id or 'TAAX454779732' }}</span>
                             {% else %}
                             <span class="badge" style="background-color: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); font-weight: 600;">{{ rec.tenant_id }}</span>
                             {% endif %}
@@ -324,7 +324,7 @@
                                         data-bs-toggle="modal" 
                                         data-bs-target="#transcriptModal"
                                         data-recording-id="{{ rec.recording_id }}"
-                                        data-tenant="{{ rec.tenant_id or 'ADMIN' }}"
+                                        data-tenant="{{ rec.tenant_id or 'TAAX454779732' }}"
                                         data-caller="{% if rec.direction == 'inbound' %}{{ rec.caller_number or 'Inbound Caller' }}{% else %}{{ rec.caller_number or rec.did_number or '+918065355408' }}{% endif %}"
                                         data-callee="{% if rec.direction == 'inbound' %}{{ rec.callee_number or rec.did_number or '+918065355408' }}{% else %}{{ rec.callee_number or 'Outbound Recipient' }}{% endif %}"
                                         data-direction="{{ (rec.direction or 'call') | upper }}"
@@ -514,7 +514,7 @@
                     <div class="row g-2">
                         <div class="col-6 col-sm-3">
                             <span class="text-muted">Tenant:</span>
-                            <span id="modal-tenant" class="fw-semibold ms-1 text-primary">ADMIN</span>
+                            <span id="modal-tenant" class="fw-semibold ms-1 text-primary">TAAX454779732</span>
                         </div>
                         <div class="col-6 col-sm-3">
                             <span class="text-muted">Direction:</span>
@@ -565,7 +565,7 @@ document.addEventListener('DOMContentLoaded', function() {
             if (!button) return;
 
             const recId = button.getAttribute('data-recording-id') || '';
-            const tenant = button.getAttribute('data-tenant') || 'ADMIN';
+            const tenant = button.getAttribute('data-tenant') || 'TAAX454779732';
             const caller = button.getAttribute('data-caller') || '-';
             const callee = button.getAttribute('data-callee') || '-';
             const direction = button.getAttribute('data-direction') || 'CALL';
@@ -657,7 +657,7 @@ function startPollingTranscription(recordingId, btn) {
                     const startedAt = data.started_at ? data.started_at.substring(0, 19).replace('T', ' ') : '-';
                     const durSec = data.duration_seconds || 0;
                     const durStr = Math.floor(durSec / 60) + ':' + String(durSec % 60).padStart(2, '0');
-                    const viewBtnHtml = `<button type="button" class="btn btn-sm btn-outline-info view-transcript-btn d-flex align-items-center gap-1 py-0 px-2" style="height: 28px; font-size: 0.78rem;" data-bs-toggle="modal" data-bs-target="#transcriptModal" data-recording-id="${recordingId}" data-tenant="${data.tenant_id || 'ADMIN'}" data-caller="${callerNum}" data-callee="${calleeNum}" data-direction="${dir}" data-started="${startedAt}" data-duration="${durStr}" data-transcript="${transcriptEscaped}" title="View Gemini AI Transcript"><i class="bi bi-file-earmark-text"></i> View</button>`;
+                    const viewBtnHtml = `<button type="button" class="btn btn-sm btn-outline-info view-transcript-btn d-flex align-items-center gap-1 py-0 px-2" style="height: 28px; font-size: 0.78rem;" data-bs-toggle="modal" data-bs-target="#transcriptModal" data-recording-id="${recordingId}" data-tenant="${data.tenant_id || 'TAAX454779732'}" data-caller="${callerNum}" data-callee="${calleeNum}" data-direction="${dir}" data-started="${startedAt}" data-duration="${durStr}" data-transcript="${transcriptEscaped}" title="View Gemini AI Transcript"><i class="bi bi-file-earmark-text"></i> View</button>`;
                     const downloadBtnHtml = `<a href="/egress/${encodeURIComponent(recordingId)}/transcript/download" class="btn btn-sm btn-outline-secondary py-0 px-2" style="height: 28px; font-size: 0.78rem;" title="Download Transcript as Text File (.txt)"><i class="bi bi-download"></i> .txt</a>`;
                     cell.innerHTML = `<div class="d-flex align-items-center gap-1">${viewBtnHtml}${downloadBtnHtml}</div>`;
                 }

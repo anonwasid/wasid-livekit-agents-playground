@@ -26,6 +26,7 @@ from sqlalchemy import (
     desc,
     or_,
     text,
+    update,
 )
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -39,6 +40,28 @@ logger = logging.getLogger(__name__)
 
 Base = declarative_base()
 
+CANONICAL_HQ_TENANT_ID = "TAAX454779732"
+HQ_DID_NUMBER = "+918065355408"
+HQ_TENANT_ALIASES = frozenset({CANONICAL_HQ_TENANT_ID, "ADMIN", "wasid-hq", "default", "platform", ""})
+HQ_QUERY_TENANTS = (CANONICAL_HQ_TENANT_ID, "ADMIN", "wasid-hq")
+
+
+def normalize_hq_tenant_id(
+    tenant_id: Optional[str],
+    did_number: Optional[str] = None,
+    *,
+    preserve_legacy_admin: bool = False,
+) -> str:
+    """Normalize HQ tenant aliases ('wasid-hq', 'ADMIN', empty/default) to canonical TAAX454779732."""
+    tid = (tenant_id or "").strip()
+    if preserve_legacy_admin and tid.upper() == "ADMIN":
+        return "ADMIN"
+    if not tid or tid in ("wasid-hq", "default", "None", "platform") or tid.upper() == "ADMIN":
+        return CANONICAL_HQ_TENANT_ID
+    if did_number == HQ_DID_NUMBER and tid in HQ_TENANT_ALIASES:
+        return CANONICAL_HQ_TENANT_ID
+    return tid
+
 
 class DidRoutingRecord(Base):
     """Authoritative DID routing table in PostgreSQL."""
@@ -46,7 +69,7 @@ class DidRoutingRecord(Base):
     __tablename__ = "did_routings"
 
     did = Column(String(32), primary_key=True, index=True)
-    tenant_id = Column(String(64), nullable=False, index=True, default="wasid-hq")
+    tenant_id = Column(String(64), nullable=False, index=True, default=CANONICAL_HQ_TENANT_ID)
     tenant_name = Column(String(128), nullable=False, default="WASID HQ")
     agent_id = Column(String(64), nullable=False, default="wasid-ai-automation-master")
     provider = Column(String(32), nullable=False, default="vobiz")
@@ -83,7 +106,7 @@ class CallRecord(Base):
     __tablename__ = "calls"
 
     call_id = Column(String(64), primary_key=True, index=True)
-    tenant_id = Column(String(64), nullable=False, index=True, default="wasid-hq")
+    tenant_id = Column(String(64), nullable=False, index=True, default=CANONICAL_HQ_TENANT_ID)
     room_name = Column(String(128), nullable=False, index=True)
     direction = Column(String(16), nullable=False, default="inbound")  # inbound / outbound
     caller_did = Column(String(32), nullable=False, default="")
@@ -130,7 +153,7 @@ class CallRecordingRecord(Base):
     caller_number = Column(String(32), nullable=False, default="")
     callee_number = Column(String(32), nullable=False, default="")
     did_number = Column(String(32), nullable=False, default="")
-    tenant_id = Column(String(64), nullable=False, index=True, default="wasid-hq")
+    tenant_id = Column(String(64), nullable=False, index=True, default=CANONICAL_HQ_TENANT_ID)
     agent_id = Column(String(64), nullable=False, default="wasid-ai-automation-master")
     status = Column(String(32), nullable=False, default="recording")  # recording, completed, failed, deleted
     duration_seconds = Column(Integer, nullable=False, default=0)
@@ -284,9 +307,14 @@ class TelephonyDatabase:
                     match = re.search(r'(?:sip-in|call-out|sip-out)[-_]+(?:\+)?(\d{10,15})', rname)
                     phone = f"+{match.group(1)}" if match else ""
 
-                    # 1. Tenant ID attribution: for admin DID or missing tenant, attribute to ADMIN
-                    if not rec.tenant_id or rec.tenant_id in ("wasid-hq", "default", "None", "") or rec.did_number == "+918065355408":
-                        rec.tenant_id = "ADMIN"
+                    # 1. Tenant ID attribution: normalize HQ aliases and HQ DID to canonical TAAX454779732
+                    if (
+                        not rec.tenant_id
+                        or rec.tenant_id in HQ_TENANT_ALIASES
+                        or rec.tenant_id == "None"
+                        or (rec.did_number == HQ_DID_NUMBER and rec.tenant_id in HQ_TENANT_ALIASES)
+                    ):
+                        rec.tenant_id = CANONICAL_HQ_TENANT_ID
 
                     # 2. Contact numbers: Inbound vs Outbound
                     if is_inbound:
@@ -377,7 +405,7 @@ class TelephonyDatabase:
                 else:
                     record = DidRoutingRecord(
                         did=did,
-                        tenant_id=tenant_id or "wasid-hq",
+                        tenant_id=normalize_hq_tenant_id(tenant_id, did),
                         tenant_name=tenant_name or "WASID HQ",
                         agent_id=agent_id,
                         provider=provider,
@@ -401,17 +429,18 @@ class TelephonyDatabase:
         caller_did: str,
         callee_did: str,
         agent_id: str,
-        tenant_id: str = "wasid-hq",
+        tenant_id: str = CANONICAL_HQ_TENANT_ID,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Record the start of a call in the PostgreSQL database."""
         await self.init_db()
+        normalized_tid = normalize_hq_tenant_id(tenant_id, callee_did or caller_did)
         sessionmaker = self.get_sessionmaker()
         async with sessionmaker() as session:
             async with session.begin():
                 record = CallRecord(
                     call_id=call_id,
-                    tenant_id=tenant_id,
+                    tenant_id=normalized_tid,
                     room_name=room_name,
                     direction=direction,
                     caller_did=caller_did,
@@ -478,7 +507,7 @@ class TelephonyDatabase:
         caller_number: str = "",
         callee_number: str = "",
         did_number: str = "",
-        tenant_id: str = "wasid-hq",
+        tenant_id: str = CANONICAL_HQ_TENANT_ID,
         agent_id: str = "wasid-ai-automation-master",
         status: str = "recording",
         storage_bucket: str = "n8n-production-backups",
@@ -489,6 +518,11 @@ class TelephonyDatabase:
     ) -> Dict[str, Any]:
         """Create a new call recording record in PostgreSQL."""
         await self.init_db()
+        normalized_tid = normalize_hq_tenant_id(
+            tenant_id,
+            did_number,
+            preserve_legacy_admin=True,
+        )
         sessionmaker = self.get_sessionmaker()
         async with sessionmaker() as session:
             async with session.begin():
@@ -501,7 +535,7 @@ class TelephonyDatabase:
                     caller_number=caller_number,
                     callee_number=callee_number,
                     did_number=did_number,
-                    tenant_id=tenant_id,
+                    tenant_id=normalized_tid,
                     agent_id=agent_id,
                     status=status,
                     duration_seconds=duration_seconds,
@@ -598,6 +632,49 @@ class TelephonyDatabase:
             record = result.scalars().first()
             return record.to_dict() if record else None
 
+    @staticmethod
+    def _is_hq_tenant_query(tenant_id: Optional[str]) -> bool:
+        if not tenant_id:
+            return False
+        tid_u = tenant_id.strip().upper()
+        return tid_u in (CANONICAL_HQ_TENANT_ID, "ADMIN", "WASID-HQ")
+
+    async def is_recording_entitled(self, tenant_id: Optional[str]) -> bool:
+        """Check whether the resolved tenant is entitled to automatic call recording.
+
+        - HQ (TAAX454779732) is gated by RECORD_ADMIN_CALLS (defaults to false).
+        - Customer tenants require an active ADDON_RECORDING subscription (fail-closed).
+        """
+        tid = normalize_hq_tenant_id(tenant_id)
+        if tid == CANONICAL_HQ_TENANT_ID:
+            return os.getenv("RECORD_ADMIN_CALLS", "false").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+
+        await self.init_db()
+        sessionmaker = self.get_sessionmaker()
+        async with sessionmaker() as session:
+            try:
+                query = text(
+                    "SELECT 1 FROM customer_subscriptions "
+                    "WHERE tenant_id = :tid "
+                    "AND sku = 'ADDON_RECORDING' "
+                    "AND status = 'active' "
+                    "AND (current_period_end IS NULL OR current_period_end > :now_utc) "
+                    "LIMIT 1"
+                )
+                res = await session.execute(
+                    query,
+                    {"tid": tid, "now_utc": datetime.now(timezone.utc)},
+                )
+                return res.scalar_one_or_none() is not None
+            except Exception as e:
+                logger.debug("Recording entitlement check failed closed for tenant %s: %s", tid, e)
+                return False
+
     async def list_recordings(
         self,
         direction: Optional[str] = None,
@@ -618,12 +695,11 @@ class TelephonyDatabase:
             if status and status.lower() != "all":
                 stmt = stmt.where(CallRecordingRecord.status == status.lower())
             if tenant_id and tenant_id.lower() != "all":
-                if tenant_id.upper() == "ADMIN":
+                if self._is_hq_tenant_query(tenant_id):
                     stmt = stmt.where(
                         or_(
-                            CallRecordingRecord.tenant_id == "ADMIN",
-                            CallRecordingRecord.tenant_id == "wasid-hq",
-                            CallRecordingRecord.did_number == "+918065355408",
+                            CallRecordingRecord.tenant_id.in_(HQ_QUERY_TENANTS),
+                            CallRecordingRecord.did_number == HQ_DID_NUMBER,
                         )
                     )
                 else:
@@ -663,7 +739,7 @@ class TelephonyDatabase:
             stmt = select(CallRecordingRecord.tenant_id).where(CallRecordingRecord.status != "deleted").distinct()
             res = await session.execute(stmt)
             tenants = set(r for r in res.scalars() if r)
-            tenants.add("ADMIN")
+            tenants.add(CANONICAL_HQ_TENANT_ID)
             return sorted(list(tenants))
 
     async def get_distinct_dids(self) -> List[str]:
@@ -751,9 +827,15 @@ class TelephonyDatabase:
                             update(CallRecordingRecord)
                             .where(
                                 CallRecordingRecord.room_name == c_match.room_name,
-                                or_(CallRecordingRecord.call_id.is_(None), CallRecordingRecord.tenant_id.in_(["ADMIN", "wasid-hq"]))
+                                or_(
+                                    CallRecordingRecord.call_id.is_(None),
+                                    CallRecordingRecord.tenant_id.in_(HQ_QUERY_TENANTS),
+                                ),
                             )
-                            .values(call_id=c_match.call_id, tenant_id=c_match.tenant_id)
+                            .values(
+                                call_id=c_match.call_id,
+                                tenant_id=normalize_hq_tenant_id(c_match.tenant_id),
+                            )
                         )
                         await session.commit()
                 except Exception as bfe:
@@ -790,28 +872,22 @@ class TelephonyDatabase:
                 )
             if tenant_id and tenant_id.lower() != "all":
                 if room_name or call_id:
-                    # When querying a specific unique room or call, match tenant or allow platform carrier ADMIN records
+                    # When querying a specific unique room or call, match tenant or allow platform HQ records
                     stmt = stmt.where(
                         or_(
                             CallRecordingRecord.tenant_id.ilike(f"%{tenant_id}%"),
-                            CallRecordingRecord.tenant_id.in_(["ADMIN", "wasid-hq"]),
+                            CallRecordingRecord.tenant_id.in_(HQ_QUERY_TENANTS),
                         )
                     )
-                elif tenant_id.upper() == "ADMIN" and not phone_number:
+                elif self._is_hq_tenant_query(tenant_id) and not phone_number:
                     stmt = stmt.where(
                         or_(
-                            CallRecordingRecord.tenant_id == "ADMIN",
-                            CallRecordingRecord.tenant_id == "wasid-hq",
-                            CallRecordingRecord.did_number == "+918065355408",
+                            CallRecordingRecord.tenant_id.in_(HQ_QUERY_TENANTS),
+                            CallRecordingRecord.did_number == HQ_DID_NUMBER,
                         )
                     )
-                elif tenant_id.upper() == "ADMIN":
-                    stmt = stmt.where(
-                        or_(
-                            CallRecordingRecord.tenant_id == "ADMIN",
-                            CallRecordingRecord.tenant_id == "wasid-hq",
-                        )
-                    )
+                elif self._is_hq_tenant_query(tenant_id):
+                    stmt = stmt.where(CallRecordingRecord.tenant_id.in_(HQ_QUERY_TENANTS))
                 else:
                     stmt = stmt.where(CallRecordingRecord.tenant_id.ilike(f"%{tenant_id}%"))
             if did_number and did_number.lower() != "all":

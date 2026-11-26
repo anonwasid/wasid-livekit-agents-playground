@@ -241,6 +241,31 @@ class LiveKitClient:
         resp = await lk.egress.list_egress(req)
         return list(resp.items)
 
+    @staticmethod
+    def _build_s3_upload(
+        s3_bucket: Optional[str] = None,
+        s3_endpoint: Optional[str] = None,
+        s3_access_key: Optional[str] = None,
+        s3_secret: Optional[str] = None,
+        s3_region: Optional[str] = None,
+    ) -> Optional[api.S3Upload]:
+        """Build S3Upload configuration targeting Cloudflare R2 / S3 if credentials are present."""
+        bucket = s3_bucket or os.getenv("R2_BUCKET", "n8n-production-backups")
+        access_key = s3_access_key or os.getenv("R2_ACCESS_KEY_ID", "")
+        secret = s3_secret or os.getenv("R2_SECRET_ACCESS_KEY", "")
+        endpoint = s3_endpoint or os.getenv("R2_ENDPOINT", "")
+        region = s3_region or os.getenv("R2_REGION", "auto")
+        if bucket and access_key and secret and endpoint:
+            return api.S3Upload(
+                bucket=bucket,
+                access_key=access_key,
+                secret=secret,
+                endpoint=endpoint,
+                region=region,
+                force_path_style=True,
+            )
+        return None
+
     async def start_room_composite_egress(
         self,
         room_name: str,
@@ -253,29 +278,28 @@ class LiveKitClient:
         s3_access_key: Optional[str] = None,
         s3_secret: Optional[str] = None,
         s3_region: Optional[str] = None,
+        file_type: Optional[api.EncodedFileType] = None,
     ):
         """Start a room composite egress with direct Cloudflare R2 / S3 upload."""
         lk = await self._get_api()
+        s3_upload = self._build_s3_upload(
+            s3_bucket=s3_bucket,
+            s3_endpoint=s3_endpoint,
+            s3_access_key=s3_access_key,
+            s3_secret=s3_secret,
+            s3_region=s3_region,
+        )
 
-        s3_bucket = s3_bucket or os.getenv("R2_BUCKET", "n8n-production-backups")
-        s3_access_key = s3_access_key or os.getenv("R2_ACCESS_KEY_ID", "")
-        s3_secret = s3_secret or os.getenv("R2_SECRET_ACCESS_KEY", "")
-        s3_endpoint = s3_endpoint or os.getenv("R2_ENDPOINT", "")
-        s3_region = s3_region or os.getenv("R2_REGION", "auto")
-
-        s3_upload = None
-        if s3_bucket and s3_access_key and s3_secret and s3_endpoint:
-            s3_upload = api.S3Upload(
-                bucket=s3_bucket,
-                access_key=s3_access_key,
-                secret=s3_secret,
-                endpoint=s3_endpoint,
-                region=s3_region,
-                force_path_style=True,
+        resolved_file_type = file_type
+        if resolved_file_type is None:
+            resolved_file_type = (
+                api.EncodedFileType.OGG
+                if (audio_only and output_filename.lower().endswith(".ogg"))
+                else api.EncodedFileType.MP4
             )
 
         file_output = api.EncodedFileOutput(
-            file_type=api.EncodedFileType.MP4,
+            file_type=resolved_file_type,
             filepath=output_filename,
             s3=s3_upload,
         )
@@ -290,6 +314,41 @@ class LiveKitClient:
 
         return await lk.egress.start_room_composite_egress(composite_request)
 
+    async def start_track_composite_egress(
+        self,
+        room_name: str,
+        output_filename: str,
+        audio_track_id: str,
+        video_track_id: str = "",
+        s3_bucket: Optional[str] = None,
+        s3_endpoint: Optional[str] = None,
+        s3_access_key: Optional[str] = None,
+        s3_secret: Optional[str] = None,
+        s3_region: Optional[str] = None,
+    ):
+        """Start a chromeless TrackComposite Egress (OGG/Opus audio-only) targeting R2/S3."""
+        lk = await self._get_api()
+        s3_upload = self._build_s3_upload(
+            s3_bucket=s3_bucket,
+            s3_endpoint=s3_endpoint,
+            s3_access_key=s3_access_key,
+            s3_secret=s3_secret,
+            s3_region=s3_region,
+        )
+
+        file_output = api.EncodedFileOutput(
+            file_type=api.EncodedFileType.OGG,
+            filepath=output_filename,
+            s3=s3_upload,
+        )
+
+        req = api.TrackCompositeEgressRequest(
+            room_name=room_name,
+            audio_track_id=audio_track_id,
+            video_track_id=video_track_id,
+            file_outputs=[file_output],
+        )
+        return await lk.egress.start_track_composite_egress(req)
 
     async def stop_egress(self, egress_id: str):
         """Stop an egress job"""
@@ -297,11 +356,28 @@ class LiveKitClient:
         req = api.StopEgressRequest(egress_id=egress_id)
         return await lk.egress.stop_egress(req)
 
-    async def start_track_egress(self, room_name: str, track_sid: str, output_filepath: str):
-        """Start a single-track egress"""
+    async def start_track_egress(
+        self,
+        room_name: str,
+        track_sid: str,
+        output_filepath: str,
+        s3_bucket: Optional[str] = None,
+        s3_endpoint: Optional[str] = None,
+        s3_access_key: Optional[str] = None,
+        s3_secret: Optional[str] = None,
+        s3_region: Optional[str] = None,
+    ):
+        """Start a chromeless single-track egress with optional Cloudflare R2 / S3 upload."""
         lk = await self._get_api()
         from livekit.protocol.egress import TrackEgressRequest, DirectFileOutput
-        file_output = DirectFileOutput(filepath=output_filepath)
+        s3_upload = self._build_s3_upload(
+            s3_bucket=s3_bucket,
+            s3_endpoint=s3_endpoint,
+            s3_access_key=s3_access_key,
+            s3_secret=s3_secret,
+            s3_region=s3_region,
+        )
+        file_output = DirectFileOutput(filepath=output_filepath, s3=s3_upload)
         req = TrackEgressRequest(room_name=room_name, track_id=track_sid, file=file_output)
         return await lk.egress.start_track_egress(req)
 
