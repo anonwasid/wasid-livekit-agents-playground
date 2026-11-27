@@ -54,7 +54,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"⚠️ Failed to initialize Telephony Database: {e}")
 
-    # Start Recording Supervisor
+    # Start Durable Transcription Queue Worker Pool
+    try:
+        from app.services.tx_queue import tx_queue
+        await tx_queue.start()
+        print("✅ Durable Redis/Async Transcription Queue started")
+    except Exception as e:
+        print(f"⚠️ Failed to start Transcription Queue: {e}")
+
+    # Start Recording Supervisor (includes guarded 6h split retention pruning)
     try:
         from app.services.recording_supervisor import start_recording_supervisor, stop_recording_supervisor
         start_recording_supervisor()
@@ -62,31 +70,17 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"⚠️ Failed to start Recording Supervisor: {e}")
 
-    # Start Automated 30-Day Retention Pruning Loop
-    prune_task = None
-    async def _retention_pruning_loop():
-        await asyncio.sleep(10)  # Wait 10s after startup
-        while True:
-            try:
-                from app.services.db import telephony_db
-                res = await telephony_db.prune_expired_recordings(days=30)
-                if res.get("deleted_count", 0) > 0:
-                    print(f"🧹 Automated Retention Pruned: {res['deleted_count']} recording(s) older than 30 days ({res['freed_bytes']} bytes freed from R2 and DB)")
-            except Exception as e:
-                print(f"⚠️ Retention pruning error: {e}")
-            await asyncio.sleep(6 * 3600)  # Check every 6 hours
-
-    prune_task = asyncio.create_task(_retention_pruning_loop())
-    print("✅ Automated 1-Month Call Recording Retention policy initialized (runs every 6h)")
-
     yield
 
     # Shutdown
-    if prune_task:
-        prune_task.cancel()
     try:
         from app.services.recording_supervisor import stop_recording_supervisor
         stop_recording_supervisor()
+    except Exception:
+        pass
+    try:
+        from app.services.tx_queue import tx_queue
+        await tx_queue.stop()
     except Exception:
         pass
     print("👋 LiveKit Dashboard shutting down...")
@@ -285,6 +279,7 @@ async def add_security_headers(request: Request, call_next):
         "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
         "font-src 'self' https://cdn.jsdelivr.net; "
         "img-src 'self' data: https:; "
+        "media-src 'self' https://*.r2.cloudflarestorage.com; "
         "connect-src 'self';"
     )
     response.headers["Content-Security-Policy"] = csp

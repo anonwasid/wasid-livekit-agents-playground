@@ -87,15 +87,19 @@ async def test_transcription_persistence_and_query():
 
 def test_api_v1_transcriptions_endpoint():
     with TestClient(app, raise_server_exceptions=False) as client:
-        # JSON querying
-        resp = client.get("/api/v1/transcriptions?tenant_id=ADMIN&limit=5")
+        # Unauthenticated request fails closed (401)
+        resp_unauth = client.get("/api/v1/transcriptions?tenant_id=ADMIN&limit=5")
+        assert resp_unauth.status_code == 401
+
+        # JSON querying with Admin Basic auth
+        resp = client.get("/api/v1/transcriptions?tenant_id=ADMIN&limit=5", headers=_auth_headers())
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "success"
         assert isinstance(data["transcriptions"], list)
 
-        # Plain text formatting
-        resp_txt = client.get("/api/v1/transcriptions?format=text&limit=5")
+        # Plain text formatting with Admin Basic auth
+        resp_txt = client.get("/api/v1/transcriptions?format=text&limit=5", headers=_auth_headers())
         assert resp_txt.status_code == 200
         assert resp_txt.headers["content-type"].startswith("text/plain")
 
@@ -161,8 +165,13 @@ async def test_30_day_retention_prune():
             session.add(old_rec)
 
     res = await telephony_db.prune_expired_recordings(days=30)
+    assert res["audio_expired_count"] >= 1
     assert res["deleted_count"] >= 1
     assert res["freed_bytes"] >= 1024
 
+    # Split retention: after 30 days, media is expired while completed row remains intact
     pruned = await telephony_db.get_recording(old_rec_id)
-    assert pruned is None or pruned.get("status") == "deleted"
+    assert pruned is not None
+    assert pruned.get("media_status") == "expired"
+    assert pruned.get("storage_object_key") is None
+    assert pruned.get("status") == "completed"

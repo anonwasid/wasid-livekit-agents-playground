@@ -384,7 +384,6 @@ async def test_duplicate_egress_ended_event_id_runs_once():
     with patch("app.routes.webhooks.get_livekit_client", return_value=MagicMock()), \
          patch.object(telephony_db, "update_recording", new=AsyncMock(return_value={})) as mock_upd, \
          patch.object(telephony_db, "record_call_end", new=AsyncMock(return_value=None)), \
-         patch("app.routes.webhooks._background_convert_mp3", new=AsyncMock(return_value=None)) as mock_mp3, \
          patch("app.routes.webhooks._background_transcribe", new=AsyncMock(return_value=None)) as mock_tx:
         r1 = await wh.process_verified_event(ev)
         r2 = await wh.process_verified_event(ev)
@@ -394,7 +393,6 @@ async def test_duplicate_egress_ended_event_id_runs_once():
     assert r1.status_code == 200
     assert r2.status_code == 200
     mock_upd.assert_awaited_once()
-    mock_mp3.assert_awaited_once_with(rec_id, "recordings/2026/11/27/inbound/dedupe.ogg")
     mock_tx.assert_awaited_once_with(rec_id)
 
 

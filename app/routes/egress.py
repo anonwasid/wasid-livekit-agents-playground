@@ -1,21 +1,76 @@
 """Egress and Call Recording Routes for WASID LiveKit Platform."""
 
 import logging
+import os
+import secrets
 from datetime import datetime
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 
 from app.security.basic_auth import get_current_user, requires_admin
 from app.security.csrf import get_csrf_token, verify_csrf_token
-from app.services.db import telephony_db
+from app.services.db import CANONICAL_HQ_TENANT_ID, normalize_hq_tenant_id, telephony_db
 from app.services.livekit import LiveKitClient, get_livekit_client
 from app.services.storage_r2 import storage_r2
+from app.services.transcode import ensure_mp3_in_r2
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _is_valid_internal_service_key(request: Request) -> bool:
+    provided = (request.headers.get("X-Internal-Service-Key") or "").strip()
+    if not provided:
+        return False
+    candidates = [
+        (os.getenv("INTERNAL_SERVICE_KEY") or "").strip(),
+        (os.getenv("CONTROL_PLANE_API_KEY") or "").strip(),
+    ]
+    return any(key and secrets.compare_digest(provided, key) for key in candidates)
+
+
+async def requires_api_access(request: Request) -> Dict[str, Any]:
+    """Allow Admin Basic/session auth OR valid X-Internal-Service-Key; return caller auth context."""
+    caller_tenant_id = (request.headers.get("X-Tenant-Id") or "").strip() or None
+    user = get_current_user(request)
+    if user:
+        return {"is_admin": True, "user": user, "caller_tenant_id": caller_tenant_id}
+    if _is_valid_internal_service_key(request):
+        return {"is_admin": False, "user": "internal_service", "caller_tenant_id": caller_tenant_id}
+    raise HTTPException(
+        status_code=401,
+        detail="Authentication required",
+        headers={"WWW-Authenticate": "Basic"},
+    )
+
+
+def _enforce_recording_tenant(rec: Dict[str, Any], auth_ctx: Dict[str, Any]) -> None:
+    """Enforce strict tenant ownership when X-Tenant-Id is supplied or caller is non-admin."""
+    caller_tid = auth_ctx.get("caller_tenant_id")
+    is_admin = bool(auth_ctx.get("is_admin"))
+    if caller_tid is None and is_admin:
+        return
+    if not caller_tid:
+        raise HTTPException(status_code=403, detail="X-Tenant-Id header required for non-admin recording access")
+
+    rec_tid = normalize_hq_tenant_id(rec.get("tenant_id"), rec.get("did_number"))
+    req_tid = normalize_hq_tenant_id(caller_tid)
+    if rec_tid != req_tid:
+        raise HTTPException(status_code=403, detail="Cross-tenant recording access forbidden")
+
+
+def _inline_media_type_for_key(object_key: str) -> str:
+    lower = (object_key or "").lower()
+    if lower.endswith(".mp3"):
+        return "audio/mpeg"
+    if lower.endswith(".ogg") or lower.endswith(".oga") or lower.endswith(".opus"):
+        return "audio/ogg"
+    if lower.endswith(".wav"):
+        return "audio/wav"
+    return "audio/mp4"
 
 
 @router.get("/egress", response_class=HTMLResponse, dependencies=[Depends(requires_admin)])
@@ -95,33 +150,22 @@ async def egress_index(
     return request.app.state.templates.TemplateResponse(request, template_name, template_data)
 
 
-from app.services.transcode import ensure_mp3_in_r2
-
-
-@router.get("/egress/{recording_id}/stream", dependencies=[Depends(requires_admin)])
-async def stream_recording(
-    request: Request,
+async def _build_stream_redirect_url(
     recording_id: str,
-):
-    """Stream audio recording with HTTP Range support for scrubbing in HTML5 player."""
+    auth_ctx: Optional[Dict[str, Any]] = None,
+) -> str:
     rec = await telephony_db.get_recording(recording_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Recording not found")
+    if auth_ctx is not None:
+        _enforce_recording_tenant(rec, auth_ctx)
 
     object_key = rec.get("storage_object_key")
-    if not object_key:
-        raise HTTPException(status_code=404, detail="Recording media file path not found")
+    if rec.get("media_status") == "expired" or rec.get("status") == "deleted" or not object_key:
+        raise HTTPException(status_code=410, detail="Recording audio media has expired")
 
-    # Determine stream key and appropriate media_type
     stream_key = object_key
-    if object_key.endswith(".mp3"):
-        media_type = "audio/mpeg"
-    elif object_key.endswith(".ogg"):
-        media_type = "audio/ogg"
-    else:
-        media_type = "audio/mp4"
-
-    # If cached MP3 is already available, prefer MP3 for best compatibility
+    media_type = _inline_media_type_for_key(object_key)
     if not object_key.endswith(".mp3"):
         mp3_key = object_key.rsplit(".", 1)[0] + ".mp3"
         try:
@@ -131,54 +175,74 @@ async def stream_recording(
         except Exception:
             pass
 
-    try:
-        range_header = request.headers.get("Range")
-        status_code, resp_headers, body_stream = await storage_r2.stream_object(
-            stream_key,
-            range_header=range_header,
-        )
-        resp_headers["Content-Type"] = media_type
-        return StreamingResponse(
-            body_stream,
-            status_code=status_code,
-            headers=resp_headers,
-            media_type=media_type,
-        )
-    except Exception as e:
-        logger.error("Error streaming recording %s: %s", recording_id, e)
-        raise HTTPException(status_code=502, detail=f"Failed to stream recording: {e}")
+    url = storage_r2.generate_presigned_url(
+        stream_key,
+        expires_in=300,
+        download=False,
+        inline_content_type=media_type,
+    )
+    if not url:
+        raise HTTPException(status_code=500, detail="Failed to generate secure playback link")
+    return url
 
 
-async def _get_recording_download_url(recording_id: str) -> str:
+@router.get("/egress/{recording_id}/stream", dependencies=[Depends(requires_admin)])
+async def stream_recording(
+    request: Request,
+    recording_id: str,
+):
+    """Redirect browser HTML5 player directly to a 5-minute inline R2 presigned URL (zero proxy bytes)."""
+    caller_tid = (request.headers.get("X-Tenant-Id") or "").strip() or None
+    auth_ctx = {"is_admin": True, "caller_tenant_id": caller_tid}
+    url = await _build_stream_redirect_url(recording_id, auth_ctx=auth_ctx)
+    return RedirectResponse(url=url, status_code=307)
+
+
+@router.get("/api/v1/egress/{recording_id}/stream")
+async def api_stream_recording(
+    recording_id: str,
+    auth_ctx: Dict[str, Any] = Depends(requires_api_access),
+):
+    """API endpoint returning a 307 redirect directly to an inline 5-minute R2 presigned URL."""
+    url = await _build_stream_redirect_url(recording_id, auth_ctx=auth_ctx)
+    return RedirectResponse(url=url, status_code=307)
+
+
+async def _get_recording_download_url(
+    recording_id: str,
+    auth_ctx: Optional[Dict[str, Any]] = None,
+) -> str:
     rec = await telephony_db.get_recording(recording_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Recording not found")
+    if auth_ctx is not None:
+        _enforce_recording_tenant(rec, auth_ctx)
 
     object_key = rec.get("storage_object_key")
-    if not object_key:
-        raise HTTPException(status_code=404, detail="Recording file not available")
+    if rec.get("media_status") == "expired" or rec.get("status") == "deleted" or not object_key:
+        raise HTTPException(status_code=410, detail="Recording audio media has expired")
 
-    # Ensure recording is in standard MP3 format
+    # Ensure recording is in standard MP3 format for download (legacy .ogg -> .mp3 is semaphore-capped)
     target_key = object_key
-    try:
-        mp3_key = await ensure_mp3_in_r2(object_key)
-        if mp3_key:
-            target_key = mp3_key
-            if mp3_key != object_key:
-                # Update database record to point to cached MP3
-                try:
-                    await telephony_db.update_recording(recording_id, storage_object_key=mp3_key)
-                except Exception as e:
-                    logger.debug("Non-critical: could not update storage_object_key to MP3: %s", e)
-    except Exception as e:
-        logger.warning("MP3 transcoding fallback for %s: %s", recording_id, e)
+    if not object_key.endswith(".mp3"):
+        try:
+            mp3_key = await ensure_mp3_in_r2(object_key)
+            if mp3_key:
+                target_key = mp3_key
+                if mp3_key != object_key:
+                    try:
+                        await telephony_db.update_recording(recording_id, storage_object_key=mp3_key)
+                    except Exception as e:
+                        logger.debug("Non-critical: could not update storage_object_key to MP3: %s", e)
+        except Exception as e:
+            logger.warning("MP3 transcoding fallback for %s: %s", recording_id, e)
 
     # Generate friendly MP3 filename
     direction = rec.get("direction", "call")
     caller = (rec.get("caller_number") or "caller").replace("+", "")
     callee = (rec.get("callee_number") or rec.get("did_number") or "").replace("+", "")
     ts = rec.get("started_at", "call")[:10]
-    
+
     if callee:
         filename = f"{direction}_{caller}_to_{callee}_{ts}_{recording_id[:8]}.mp3"
     else:
@@ -197,23 +261,30 @@ async def _get_recording_download_url(recording_id: str) -> str:
 
 
 @router.get("/egress/{recording_id}/download", dependencies=[Depends(requires_admin)])
-async def download_recording(recording_id: str):
+async def download_recording(request: Request, recording_id: str):
     """Directly download recording file in standard MP3 format with pre-signed Cloudflare R2 URL."""
-    url = await _get_recording_download_url(recording_id)
+    caller_tid = (request.headers.get("X-Tenant-Id") or "").strip() or None
+    url = await _get_recording_download_url(recording_id, auth_ctx={"is_admin": True, "caller_tenant_id": caller_tid})
     return RedirectResponse(url=url, status_code=307)
 
 
 @router.get("/api/v1/egress/{recording_id}/download")
-async def api_download_recording(recording_id: str):
+async def api_download_recording(
+    recording_id: str,
+    auth_ctx: Dict[str, Any] = Depends(requires_api_access),
+):
     """API endpoint to directly download recording file in MP3 format with pre-signed R2 URL."""
-    url = await _get_recording_download_url(recording_id)
+    url = await _get_recording_download_url(recording_id, auth_ctx=auth_ctx)
     return RedirectResponse(url=url, status_code=307)
 
 
 @router.get("/api/v1/egress/{recording_id}/download-url")
-async def api_download_recording_url(recording_id: str):
+async def api_download_recording_url(
+    recording_id: str,
+    auth_ctx: Dict[str, Any] = Depends(requires_api_access),
+):
     """API endpoint to obtain pre-signed MP3 download URL for a recording."""
-    url = await _get_recording_download_url(recording_id)
+    url = await _get_recording_download_url(recording_id, auth_ctx=auth_ctx)
     return {"status": "success", "recording_id": recording_id, "download_url": url}
 
 
@@ -345,15 +416,28 @@ async def get_transcriptions_api(
     room_name: Optional[str] = Query(None, description="Filter by specific LiveKit room name"),
     format: Optional[str] = Query("json", description="Output format: json or text"),
     limit: int = Query(100, ge=1, le=500),
+    auth_ctx: Dict[str, Any] = Depends(requires_api_access),
 ):
     """
-    Dedicated Querying API to retrieve call transcriptions.
-    Filtered by call ID, room name, tenant ID, DID number, caller/callee phone number, date, or recording ID.
-    Used for downstream AI summarization, CRM synchronization, and data extraction.
+    Dedicated Querying API to retrieve call transcriptions with strict tenant isolation.
+    Requires Admin Basic/session auth OR valid X-Internal-Service-Key.
     """
+    caller_tid = auth_ctx.get("caller_tenant_id")
+    is_admin = bool(auth_ctx.get("is_admin"))
+    effective_tenant_id = tenant_id
+
+    if caller_tid:
+        if tenant_id and tenant_id.strip().lower() != "all":
+            if normalize_hq_tenant_id(tenant_id) != normalize_hq_tenant_id(caller_tid):
+                raise HTTPException(status_code=403, detail="Cross-tenant transcription query forbidden")
+        effective_tenant_id = caller_tid
+    elif not is_admin:
+        if not tenant_id or tenant_id.strip().lower() == "all":
+            raise HTTPException(status_code=403, detail="Tenant scoping required for non-admin transcription queries")
+
     try:
         results = await telephony_db.query_transcriptions(
-            tenant_id=tenant_id,
+            tenant_id=effective_tenant_id,
             did_number=did_number,
             phone_number=phone_number,
             date_str=date,
@@ -373,7 +457,7 @@ async def get_transcriptions_api(
             "status": "success",
             "count": len(results),
             "filters": {
-                "tenant_id": tenant_id,
+                "tenant_id": effective_tenant_id,
                 "did_number": did_number,
                 "phone_number": phone_number,
                 "date": date,
@@ -383,6 +467,8 @@ async def get_transcriptions_api(
             },
             "transcriptions": results,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Error in query transcriptions API: %s", e)
         raise HTTPException(status_code=500, detail=f"Failed to query transcriptions: {e}")
@@ -436,7 +522,7 @@ Caller (From)  : {caller}
 Receiver (To)  : {callee}
 DID Number     : {rec.get('did_number') or '+918065355408'}
 Duration       : {mins}m {secs:02d}s
-AI Engine      : Google Gemini 3.5 Transcribe Live (SMART Mode)
+AI Engine      : Google Gemini 3.5 Transcribe
 ================================================================================
 
 TRANSCRIPT:
@@ -456,30 +542,17 @@ Generated by WASID AI Telephony Platform
 
 @router.post("/egress/{recording_id}/transcribe", dependencies=[Depends(requires_admin)])
 async def trigger_recording_transcription(recording_id: str):
-    """On-demand trigger for Gemini 3.5 Live transcription."""
-    import asyncio
-    from app.services.transcribe_gemini import gemini_transcribe
+    """On-demand trigger to enqueue recording on the durable Gemini transcription queue."""
+    from app.services.tx_queue import enqueue_transcription
+
     rec = await telephony_db.get_recording(recording_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Recording not found")
 
-    await telephony_db.update_recording_transcription(recording_id, "", status="transcribing")
-
-    def _task_done(task: asyncio.Task):
-        if task.exception():
-            logger.error(
-                "Background transcription task for %s crashed: %s",
-                recording_id, task.exception(),
-            )
-
-    task = asyncio.create_task(
-        gemini_transcribe.transcribe_recording(recording_id, force=True),
-        name=f"transcribe-{recording_id}",
-    )
-    task.add_done_callback(_task_done)
+    await enqueue_transcription(recording_id, force=True)
 
     return {
         "status": "queued",
         "recording_id": recording_id,
-        "message": "Transcription job started in background with Gemini 3.5 Live STT",
+        "message": "Transcription job queued for Google Gemini 3.5 Transcribe",
     }

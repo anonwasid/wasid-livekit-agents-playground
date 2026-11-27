@@ -166,8 +166,9 @@ class CallRecordingRecord(Base):
     ended_at = Column(DateTime(timezone=True), nullable=True)
     error_message = Column(Text, nullable=True)
     metadata_json = Column(Text, nullable=False, default="{}")
+    media_status = Column(String(32), nullable=False, default="available")  # available, expired, deleted
     transcription = Column(Text, nullable=True)
-    transcription_status = Column(String(32), nullable=False, default="pending")  # pending, transcribing, completed, failed
+    transcription_status = Column(String(32), nullable=False, default="pending")  # pending, transcribing, completed, failed, expired
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -183,6 +184,7 @@ class CallRecordingRecord(Base):
             "tenant_id": self.tenant_id,
             "agent_id": self.agent_id,
             "status": self.status,
+            "media_status": self.media_status or "available",
             "duration_seconds": self.duration_seconds,
             "file_size_bytes": self.file_size_bytes,
             "storage_provider": self.storage_provider,
@@ -275,17 +277,34 @@ class TelephonyDatabase:
                 try:
                     await conn.execute(text("ALTER TABLE call_recordings ADD COLUMN IF NOT EXISTS transcription TEXT;"))
                     await conn.execute(text("ALTER TABLE call_recordings ADD COLUMN IF NOT EXISTS transcription_status VARCHAR(32) DEFAULT 'pending';"))
+                    await conn.execute(text("ALTER TABLE call_recordings ADD COLUMN IF NOT EXISTS media_status VARCHAR(32) DEFAULT 'available';"))
                 except Exception as ex:
                     logger.debug("PostgreSQL column migration notice: %s", ex)
             else:
+                for col_ddl in (
+                    "ALTER TABLE call_recordings ADD COLUMN transcription TEXT;",
+                    "ALTER TABLE call_recordings ADD COLUMN transcription_status VARCHAR(32) DEFAULT 'pending';",
+                    "ALTER TABLE call_recordings ADD COLUMN media_status VARCHAR(32) DEFAULT 'available';",
+                ):
+                    try:
+                        await conn.execute(text(col_ddl))
+                    except Exception:
+                        pass
+
+            # Composite tenant/phone query indexes (safe idempotent migrations on PG & SQLite)
+            for idx_ddl in (
+                "CREATE INDEX IF NOT EXISTS ix_call_recordings_tenant_started ON call_recordings (tenant_id, started_at DESC);",
+                "CREATE INDEX IF NOT EXISTS ix_call_recordings_tenant_caller ON call_recordings (tenant_id, caller_number);",
+                "CREATE INDEX IF NOT EXISTS ix_call_recordings_tenant_callee ON call_recordings (tenant_id, callee_number);",
+                "CREATE INDEX IF NOT EXISTS ix_call_recordings_tenant_did ON call_recordings (tenant_id, did_number);",
+            ):
                 try:
-                    await conn.execute(text("ALTER TABLE call_recordings ADD COLUMN transcription TEXT;"))
-                except Exception:
-                    pass
-                try:
-                    await conn.execute(text("ALTER TABLE call_recordings ADD COLUMN transcription_status VARCHAR(32) DEFAULT 'pending';"))
-                except Exception:
-                    pass
+                    await conn.execute(text(idx_ddl))
+                except Exception as idx_err:
+                    logger.debug("Index creation notice: %s", idx_err)
+
+        if "postgresql" in db_url:
+            await self.ensure_active_room_unique_index()
 
         # Purge legacy mock/synthetic seed records from database
         sessionmaker = self.get_sessionmaker()
@@ -316,27 +335,24 @@ class TelephonyDatabase:
                     ):
                         rec.tenant_id = CANONICAL_HQ_TENANT_ID
 
-                    # 2. Contact numbers: Inbound vs Outbound
-                    if is_inbound:
-                        # Inbound Call:
-                        # Caller (From) = Customer Phone Number
-                        # Receiver (To) = DID Number (+918065355408)
-                        if phone and phone != "+918065355408":
-                            rec.caller_number = phone
-                        elif not rec.caller_number or rec.caller_number in ("Inbound Caller", "+918065355408"):
-                            rec.caller_number = phone or "+918009128306"
-                        rec.callee_number = "+918065355408"
-                        rec.did_number = "+918065355408"
-                    else:
-                        # Outbound Call:
-                        # Caller (From) = DID Number (+918065355408)
-                        # Receiver (To) = Customer Destination Phone Number
-                        rec.caller_number = "+918065355408"
-                        rec.did_number = "+918065355408"
-                        if phone and phone != "+918065355408":
-                            rec.callee_number = phone
-                        elif not rec.callee_number or rec.callee_number in ("+918065355408", "Inbound Caller"):
-                            rec.callee_number = phone or "+919876543210"
+                    # 2. Contact numbers: ONLY backfill legacy HQ records (never overwrite custom tenant DIDs/numbers)
+                    if rec.tenant_id == CANONICAL_HQ_TENANT_ID and (
+                        not rec.did_number or rec.did_number == HQ_DID_NUMBER
+                    ):
+                        if is_inbound:
+                            if phone and phone != HQ_DID_NUMBER:
+                                rec.caller_number = phone
+                            elif not rec.caller_number or rec.caller_number in ("Inbound Caller", HQ_DID_NUMBER):
+                                rec.caller_number = phone or "+918009128306"
+                            rec.callee_number = HQ_DID_NUMBER
+                            rec.did_number = HQ_DID_NUMBER
+                        else:
+                            rec.caller_number = HQ_DID_NUMBER
+                            rec.did_number = HQ_DID_NUMBER
+                            if phone and phone != HQ_DID_NUMBER:
+                                rec.callee_number = phone
+                            elif not rec.callee_number or rec.callee_number in (HQ_DID_NUMBER, "Inbound Caller"):
+                                rec.callee_number = phone or "+919876543210"
 
                     if not rec.transcription_status:
                         rec.transcription_status = "pending"
@@ -703,7 +719,7 @@ class TelephonyDatabase:
                         )
                     )
                 else:
-                    stmt = stmt.where(CallRecordingRecord.tenant_id.ilike(f"%{tenant_id.strip()}%"))
+                    stmt = stmt.where(CallRecordingRecord.tenant_id == tenant_id.strip())
             if did and did.lower() != "all":
                 did_clean = did.strip().replace(" ", "")
                 stmt = stmt.where(
@@ -753,13 +769,65 @@ class TelephonyDatabase:
             dids.add("+918065355408")
             return sorted(list(dids))
 
+    async def ensure_active_room_unique_index(self) -> bool:
+        """Create idempotent PostgreSQL partial unique index guarding active/completed room recordings."""
+        db_url = self.get_database_url()
+        if "postgresql" not in db_url:
+            return False
+        engine = self.get_engine()
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_call_recordings_active_room "
+                        "ON call_recordings (room_name) WHERE status IN ('recording', 'completed');"
+                    )
+                )
+            return True
+        except Exception as ex:
+            logger.warning("Could not create uq_call_recordings_active_room partial unique index: %s", ex)
+            return False
+
+    async def claim_recording_for_transcription(self, recording_id: str, force: bool = False) -> bool:
+        """Atomically claim a recording row for transcription so concurrent triggers never duplicate work."""
+        await self.init_db()
+        sessionmaker = self.get_sessionmaker()
+        async with sessionmaker() as session:
+            async with session.begin():
+                if force:
+                    stmt = (
+                        update(CallRecordingRecord)
+                        .where(
+                            CallRecordingRecord.recording_id == recording_id,
+                            CallRecordingRecord.status != "deleted",
+                        )
+                        .values(transcription_status="transcribing")
+                    )
+                else:
+                    stmt = (
+                        update(CallRecordingRecord)
+                        .where(
+                            CallRecordingRecord.recording_id == recording_id,
+                            CallRecordingRecord.status != "deleted",
+                            CallRecordingRecord.transcription_status.in_(("pending", "failed")),
+                            or_(
+                                CallRecordingRecord.transcription.is_(None),
+                                CallRecordingRecord.transcription == "",
+                            ),
+                        )
+                        .values(transcription_status="transcribing")
+                    )
+                res = await session.execute(stmt)
+                return (res.rowcount or 0) == 1
+
     async def update_recording_transcription(
         self,
         recording_id: str,
         transcription: str,
         status: str = "completed",
+        error_message: Optional[str] = None,
     ) -> bool:
-        """Update transcription text and status for a recording."""
+        """Update transcription text, status, and optional error detail for a recording."""
         await self.init_db()
         sessionmaker = self.get_sessionmaker()
         async with sessionmaker() as session:
@@ -771,6 +839,8 @@ class TelephonyDatabase:
                     return False
                 rec.transcription = transcription
                 rec.transcription_status = status
+                if error_message is not None:
+                    rec.error_message = error_message[:1000]
                 await session.flush()
                 return True
 
@@ -809,11 +879,15 @@ class TelephonyDatabase:
         room_name: Optional[str] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
-        """Query transcripts by call_id, room_name, tenant ID, DID, phone, timestamps, or recording ID."""
+        """Query transcripts with strict tenant isolation by call_id, room_name, tenant ID, DID, phone, timestamps, or recording ID."""
         await self.init_db()
         sessionmaker = self.get_sessionmaker()
+        clean_tid = tenant_id.strip() if tenant_id else None
+        is_all_tenants = bool(clean_tid and clean_tid.lower() == "all")
+        is_hq_req = bool(clean_tid and not is_all_tenants and self._is_hq_tenant_query(clean_tid))
+
         async with sessionmaker() as session:
-            # Auto-correlate missing call_id/tenant_id from calls table where room_name matches
+            # Auto-correlate missing call_id/tenant_id from calls table ONLY when tenant ownership agrees
             if room_name or call_id:
                 try:
                     c_lookup = room_name or call_id
@@ -823,21 +897,29 @@ class TelephonyDatabase:
                     c_res = await session.execute(sub_stmt)
                     c_match = c_res.scalars().first()
                     if c_match:
-                        await session.execute(
-                            update(CallRecordingRecord)
-                            .where(
-                                CallRecordingRecord.room_name == c_match.room_name,
-                                or_(
-                                    CallRecordingRecord.call_id.is_(None),
-                                    CallRecordingRecord.tenant_id.in_(HQ_QUERY_TENANTS),
-                                ),
-                            )
-                            .values(
-                                call_id=c_match.call_id,
-                                tenant_id=normalize_hq_tenant_id(c_match.tenant_id),
-                            )
+                        c_norm_tid = normalize_hq_tenant_id(c_match.tenant_id)
+                        allow_sync = (
+                            not clean_tid
+                            or is_all_tenants
+                            or (is_hq_req and c_norm_tid == CANONICAL_HQ_TENANT_ID)
+                            or (not is_hq_req and c_norm_tid == clean_tid)
                         )
-                        await session.commit()
+                        if allow_sync:
+                            await session.execute(
+                                update(CallRecordingRecord)
+                                .where(
+                                    CallRecordingRecord.room_name == c_match.room_name,
+                                    or_(
+                                        CallRecordingRecord.call_id.is_(None),
+                                        CallRecordingRecord.tenant_id.in_(HQ_QUERY_TENANTS),
+                                    ),
+                                )
+                                .values(
+                                    call_id=c_match.call_id,
+                                    tenant_id=c_norm_tid,
+                                )
+                            )
+                            await session.commit()
                 except Exception as bfe:
                     logger.debug("Correlation sync non-fatal: %s", bfe)
 
@@ -870,26 +952,21 @@ class TelephonyDatabase:
                         CallRecordingRecord.recording_id == call_id,
                     )
                 )
-            if tenant_id and tenant_id.lower() != "all":
-                if room_name or call_id:
-                    # When querying a specific unique room or call, match tenant or allow platform HQ records
-                    stmt = stmt.where(
-                        or_(
-                            CallRecordingRecord.tenant_id.ilike(f"%{tenant_id}%"),
-                            CallRecordingRecord.tenant_id.in_(HQ_QUERY_TENANTS),
-                        )
-                    )
-                elif self._is_hq_tenant_query(tenant_id) and not phone_number:
+
+            if clean_tid and not is_all_tenants:
+                if is_hq_req and not phone_number and not room_name and not call_id:
                     stmt = stmt.where(
                         or_(
                             CallRecordingRecord.tenant_id.in_(HQ_QUERY_TENANTS),
                             CallRecordingRecord.did_number == HQ_DID_NUMBER,
                         )
                     )
-                elif self._is_hq_tenant_query(tenant_id):
+                elif is_hq_req:
                     stmt = stmt.where(CallRecordingRecord.tenant_id.in_(HQ_QUERY_TENANTS))
                 else:
-                    stmt = stmt.where(CallRecordingRecord.tenant_id.ilike(f"%{tenant_id}%"))
+                    # Strict exact equality for non-HQ tenants: zero substring overlap, zero HQ spillover
+                    stmt = stmt.where(CallRecordingRecord.tenant_id == clean_tid)
+
             if did_number and did_number.lower() != "all":
                 clean_did = did_number.strip().replace(" ", "")
                 stmt = stmt.where(
@@ -924,41 +1001,96 @@ class TelephonyDatabase:
             res = await session.execute(stmt)
             return [row.to_dict() for row in res.scalars()]
 
-    async def prune_expired_recordings(self, days: int = 30) -> Dict[str, Any]:
-        """Automatically delete recordings older than 30 days from database and Cloudflare R2."""
+    async def prune_expired_recordings(
+        self,
+        days: Optional[int] = None,
+        audio_days: Optional[int] = None,
+        transcript_days: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Split retention policy: expire R2 audio after AUDIO_RETENTION_DAYS (default 30d),
+        keeping transcripts intact until TRANSCRIPT_RETENTION_DAYS (default 180d).
+        """
         from app.services.storage_r2 import storage_r2
+
         await self.init_db()
-        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-        deleted_count = 0
+        if audio_days is None:
+            audio_days = int(days) if days is not None else int(os.getenv("AUDIO_RETENTION_DAYS", "30"))
+        if transcript_days is None:
+            transcript_days = int(os.getenv("TRANSCRIPT_RETENTION_DAYS", "180"))
+
+        now = datetime.now(timezone.utc)
+        audio_cutoff = now - timedelta(days=max(1, audio_days))
+        transcript_cutoff = now - timedelta(days=max(1, transcript_days))
+
+        audio_expired_count = 0
+        transcript_expired_count = 0
         freed_bytes = 0
+
+        async def _delete_r2_variants(obj_key: Optional[str]) -> None:
+            if not obj_key or not storage_r2.is_configured:
+                return
+            candidates = {obj_key, f"{obj_key}.mp3"}
+            if "." in obj_key:
+                candidates.add(obj_key.rsplit(".", 1)[0] + ".mp3")
+            for k in candidates:
+                try:
+                    await storage_r2.delete_object(k)
+                except Exception as e:
+                    logger.warning("Error deleting R2 object %s during prune: %s", k, e)
 
         sessionmaker = self.get_sessionmaker()
         async with sessionmaker() as session:
-            stmt = select(CallRecordingRecord).where(
-                CallRecordingRecord.started_at < cutoff,
+            # Stage 1: Expire audio after AUDIO_RETENTION_DAYS while keeping completed status + transcription
+            audio_stmt = select(CallRecordingRecord).where(
+                CallRecordingRecord.started_at < audio_cutoff,
+                CallRecordingRecord.status != "deleted",
+                or_(
+                    CallRecordingRecord.media_status == "available",
+                    CallRecordingRecord.media_status.is_(None),
+                ),
+            )
+            audio_res = await session.execute(audio_stmt)
+            for rec in audio_res.scalars().all():
+                await _delete_r2_variants(rec.storage_object_key)
+                freed_bytes += rec.file_size_bytes or 0
+                rec.media_status = "expired"
+                rec.storage_object_key = None
+                audio_expired_count += 1
+
+            # Stage 2: Expire transcript + soft-delete row after TRANSCRIPT_RETENTION_DAYS
+            tx_stmt = select(CallRecordingRecord).where(
+                CallRecordingRecord.started_at < transcript_cutoff,
                 CallRecordingRecord.status != "deleted",
             )
-            res = await session.execute(stmt)
-            expired_recs = res.scalars().all()
-
-            for rec in expired_recs:
-                obj_key = rec.storage_object_key
-                if obj_key and storage_r2.is_configured:
-                    try:
-                        await storage_r2.delete_object(obj_key)
-                        await storage_r2.delete_object(f"{obj_key}.mp3")
-                    except Exception as e:
-                        logger.warning("Error deleting R2 object %s during prune: %s", obj_key, e)
-
-                freed_bytes += rec.file_size_bytes or 0
+            tx_res = await session.execute(tx_stmt)
+            for rec in tx_res.scalars().all():
+                if rec.storage_object_key:
+                    await _delete_r2_variants(rec.storage_object_key)
+                    freed_bytes += rec.file_size_bytes or 0
+                    rec.storage_object_key = None
+                rec.media_status = "expired"
+                rec.transcription = None
+                rec.transcription_status = "expired"
                 rec.status = "deleted"
-                deleted_count += 1
+                transcript_expired_count += 1
 
-            if deleted_count > 0:
+            if audio_expired_count > 0 or transcript_expired_count > 0:
                 await session.commit()
-                logger.info("Pruned %d expired recordings (>%d days old), freed %d bytes", deleted_count, days, freed_bytes)
+                logger.info(
+                    "Split retention pruned %d audio (>%dd) and %d transcripts (>%dd), freed %d bytes",
+                    audio_expired_count,
+                    audio_days,
+                    transcript_expired_count,
+                    transcript_days,
+                    freed_bytes,
+                )
 
-        return {"deleted_count": deleted_count, "freed_bytes": freed_bytes}
+        return {
+            "audio_expired_count": audio_expired_count,
+            "transcript_expired_count": transcript_expired_count,
+            "deleted_count": audio_expired_count + transcript_expired_count,
+            "freed_bytes": freed_bytes,
+        }
 
     async def delete_recording(self, recording_id: str, hard: bool = False) -> bool:
         """Mark a recording as deleted or permanently remove it."""

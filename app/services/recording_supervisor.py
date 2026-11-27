@@ -7,6 +7,7 @@ Runs continuously inside the FastAPI lifespan to guarantee:
 
 import asyncio
 import logging
+import time
 from typing import Optional
 
 from app.services.db import telephony_db
@@ -17,16 +18,48 @@ logger = logging.getLogger(__name__)
 
 _supervisor_task: Optional[asyncio.Task] = None
 _running: bool = False
+_last_retention_run: float = 0.0
+RETENTION_INTERVAL_SECONDS = 6 * 3600
+
+
+async def _run_guarded_retention(now: Optional[float] = None) -> None:
+    global _last_retention_run
+    if not _running:
+        return
+    ts = now if now is not None else time.monotonic()
+    if _last_retention_run and (ts - _last_retention_run) < RETENTION_INTERVAL_SECONDS:
+        return
+    _last_retention_run = ts
+    try:
+        res = await telephony_db.prune_expired_recordings()
+        if res.get("deleted_count", 0) > 0:
+            logger.info(
+                "Guarded retention pruned %d audio and %d transcript record(s) (%d bytes freed)",
+                res.get("audio_expired_count", 0),
+                res.get("transcript_expired_count", 0),
+                res.get("freed_bytes", 0),
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        if _running:
+            logger.warning("Guarded retention pruning error: %s", e)
 
 
 async def _supervise_recordings_loop():
     """Continuous polling loop to reconcile call recordings with LiveKit rooms."""
-    global _running
+    global _running, _last_retention_run
     _running = True
+    # Preserve startup grace period so short-lived CLI/test lifespans do not contend with SQLite startup
+    if _last_retention_run == 0.0:
+        _last_retention_run = time.monotonic() - RETENTION_INTERVAL_SECONDS + 10.0
     logger.info("Starting LiveKit Recording Supervisor background worker...")
 
     while _running:
         try:
+            await _run_guarded_retention()
+            if not _running:
+                break
             lk = get_livekit_client()
             rooms, _ = await lk.list_all_rooms()
             active_room_names = {getattr(r, "name", "") for r in rooms}
@@ -82,17 +115,26 @@ async def _supervise_recordings_loop():
                             logger.info("Supervisor finalized closed call recording %s (%s)", rec["recording_id"], rname)
                             if is_done and file_key:
                                 try:
-                                    from app.services.transcribe_gemini import gemini_transcribe
-                                    asyncio.create_task(gemini_transcribe.transcribe_recording(rec["recording_id"]))
+                                    from app.services.tx_queue import enqueue_transcription
+                                    await enqueue_transcription(rec["recording_id"])
                                 except Exception as err:
-                                    logger.debug("Supervisor auto-transcribe trigger error: %s", err)
+                                    logger.debug("Supervisor auto-transcribe enqueue error: %s", err)
 
 
+        except asyncio.CancelledError:
+            break
         except Exception as e:
+            if not _running:
+                break
             logger.debug("Supervisor loop iteration encountered error: %s", e)
 
+        if not _running:
+            break
         # Poll every 10 seconds
-        await asyncio.sleep(10)
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            break
 
 
 def start_recording_supervisor():

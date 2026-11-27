@@ -71,6 +71,7 @@ class StorageR2Service:
         download: bool = False,
         filename: Optional[str] = None,
         http_method: str = "GET",
+        inline_content_type: Optional[str] = None,
     ) -> str:
         """Generate an AWS SigV4 pre-signed URL for Cloudflare R2."""
         if not self.is_configured:
@@ -96,6 +97,9 @@ class StorageR2Service:
         if download:
             disp_filename = filename or clean_key.split("/")[-1]
             query_params["response-content-disposition"] = f'attachment; filename="{disp_filename}"'
+        elif inline_content_type:
+            query_params["response-content-disposition"] = "inline"
+            query_params["response-content-type"] = inline_content_type
 
         canonical_querystring = urllib.parse.urlencode(
             sorted(query_params.items()),

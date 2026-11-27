@@ -183,10 +183,20 @@ async def _resolve_room_call_context(
         if call_ctx.get("found"):
             call_id = call_ctx.get("call_id")
             raw_tenant = call_ctx.get("tenant_id")
-            if call_ctx.get("caller_did") and not caller:
-                caller = call_ctx.get("caller_did")
-            if call_ctx.get("callee_did") and not callee:
-                callee = call_ctx.get("callee_did")
+            ctx_caller = (call_ctx.get("caller_did") or "").strip()
+            ctx_callee = (call_ctx.get("callee_did") or "").strip()
+            if is_inbound:
+                if ctx_caller:
+                    caller = ctx_caller
+                if ctx_callee:
+                    callee = ctx_callee
+                    did = ctx_callee
+            else:
+                if ctx_caller:
+                    caller = ctx_caller
+                    did = ctx_caller
+                if ctx_callee:
+                    callee = ctx_callee
     except Exception as ctx_err:
         logger.debug("Could not resolve call context for %s: %s", room_name, ctx_err)
 
@@ -202,8 +212,21 @@ async def _resolve_room_call_context(
     return caller, callee, did, tenant_id, call_id
 
 
+def _resolve_egress_format() -> Tuple[str, api.EncodedFileType]:
+    """Return `(file_ext, EncodedFileType)` from `EGRESS_RECORDING_FORMAT` (default `'ogg'`)."""
+    fmt = (os.getenv("EGRESS_RECORDING_FORMAT", "ogg") or "ogg").strip().lower()
+    if fmt == "mp3":
+        return "mp3", api.EncodedFileType.MP3
+    return "ogg", api.EncodedFileType.OGG
+
+
+def _safe_tenant_path_segment(tenant_id: Optional[str]) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "_", (tenant_id or CANONICAL_HQ_TENANT_ID).strip())
+    return cleaned or CANONICAL_HQ_TENANT_ID
+
+
 async def auto_start_room_recording(room_name: str, lk: LiveKitClient) -> Optional[str]:
-    """Start 2-way mixed OGG audio RoomComposite Egress to Cloudflare R2 if tenant is entitled."""
+    """Start 2-way mixed audio-only RoomComposite Egress to tenant-prefixed R2 path."""
     is_inbound = room_name.startswith("sip-in-")
     is_outbound = room_name.startswith("call-out-") or room_name.startswith("sip-out-")
     if not (is_inbound or is_outbound):
@@ -229,7 +252,9 @@ async def auto_start_room_recording(room_name: str, lk: LiveKitClient) -> Option
         date_path = now.strftime("%Y/%m/%d")
         call_rand = uuid.uuid4().hex[:8]
         rec_id = f"rec_{now.strftime('%Y%m%d')}_{direction}_{call_rand}"
-        object_key = f"recordings/{date_path}/{direction}/{rec_id}.ogg"
+        ext, egress_file_type = _resolve_egress_format()
+        safe_tid = _safe_tenant_path_segment(tenant_id)
+        object_key = f"recordings/{safe_tid}/{date_path}/{direction}/{rec_id}.{ext}"
 
         # 1. Create recording record in PostgreSQL
         await telephony_db.create_recording(
@@ -264,7 +289,7 @@ async def auto_start_room_recording(room_name: str, lk: LiveKitClient) -> Option
             except Exception as cie:
                 logger.debug("Could not record inbound call start in calls table: %s", cie)
 
-        # 2. Trigger 2-way mixed audio-only RoomComposite Egress (OGG, empty layout, no custom_base_url)
+        # 2. Trigger 2-way mixed audio-only RoomComposite Egress (empty layout, no custom_base_url)
         try:
             egress_res = await lk.start_room_composite_egress(
                 room_name=room_name,
@@ -277,10 +302,10 @@ async def auto_start_room_recording(room_name: str, lk: LiveKitClient) -> Option
                 s3_access_key=storage_r2.access_key,
                 s3_secret=storage_r2.secret_key,
                 s3_region=storage_r2.region,
-                file_type=api.EncodedFileType.OGG,
+                file_type=egress_file_type,
             )
             egress_id = getattr(egress_res, "egress_id", "") or ""
-            logger.info("Successfully started 2-way audio Egress %s for room %s -> R2: %s", egress_id, room_name, object_key)
+            logger.info("Successfully started 2-way audio Egress %s for room %s -> R2: %s (%s)", egress_id, room_name, object_key, ext)
 
             # Update record with egress_id
             if egress_id:
@@ -296,27 +321,13 @@ async def auto_start_room_recording(room_name: str, lk: LiveKitClient) -> Option
             return rec_id
 
 
-async def _background_convert_mp3(recording_id: str, file_key: str):
-    """Background task to transcode completed call recording to MP3 and cache in R2."""
-    if not file_key:
-        return
-    try:
-        from app.services.transcode import ensure_mp3_in_r2
-        mp3_key = await ensure_mp3_in_r2(file_key)
-        if mp3_key and mp3_key != file_key:
-            await telephony_db.update_recording(recording_id, storage_object_key=mp3_key)
-            logger.info("Auto-converted recording %s to MP3 in R2: %s", recording_id, mp3_key)
-    except Exception as e:
-        logger.warning("Background MP3 conversion failed for %s: %s", recording_id, e)
-
-
 async def _background_transcribe(recording_id: str):
-    """Background task to transcribe completed call recording using Gemini 3.5 Transcribe Live STT."""
+    """Enqueue completed recording onto durable Redis multi-key transcription queue."""
     try:
-        from app.services.transcribe_gemini import gemini_transcribe
-        await gemini_transcribe.transcribe_recording(recording_id)
+        from app.services.tx_queue import enqueue_transcription
+        await enqueue_transcription(recording_id)
     except Exception as e:
-        logger.warning("Background transcription failed for %s: %s", recording_id, e)
+        logger.warning("Failed to enqueue transcription for %s: %s", recording_id, e)
 
 
 async def process_verified_event(event) -> Response:
@@ -386,8 +397,7 @@ async def process_verified_event(event) -> Response:
                     logger.info("Finalized recording %s (egress %s): status=%s, duration=%ds, size=%d bytes",
                                 rec_id, egress_id, status_str, duration_secs, file_size)
                     if status_str == "completed" and file_key:
-                        asyncio.create_task(_background_convert_mp3(rec_id, file_key))
-                        asyncio.create_task(_background_transcribe(rec_id))
+                        await _background_transcribe(rec_id)
 
                 # Synchronize calls table lifecycle and duration
                 if rname:
