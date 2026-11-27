@@ -310,3 +310,139 @@ async def test_mp3_download_redirects_with_mp3_extension(client, auth_headers):
         loc = r.headers.get("location", "")
         assert ".mp3" in loc
 
+
+@pytest.mark.asyncio
+async def test_concurrent_room_started_and_participant_joined_starts_single_egress(monkeypatch):
+    import asyncio
+    from app.routes import webhooks as wh
+
+    monkeypatch.setenv("RECORD_ADMIN_CALLS", "true")
+    wh._PROCESSED_WEBHOOK_IDS.clear()
+    wh._ROOM_RECORDING_LOCKS.clear()
+
+    room_name = f"sip-in-+918065355408_{uuid.uuid4().hex[:8]}"
+    lk = _mock_lk_for_room_composite(egress_id="EG_concurrent_once")
+
+    ev_room = MagicMock(id=f"EV_{uuid.uuid4().hex[:8]}", event="room_started", room=MagicMock(name=room_name))
+    ev_room.room.name = room_name
+    ev_part = MagicMock(
+        id=f"EV_{uuid.uuid4().hex[:8]}",
+        event="participant_joined",
+        room=MagicMock(name=room_name),
+        participant=MagicMock(identity="sip_+918009128306"),
+    )
+    ev_part.room.name = room_name
+
+    orig_create = telephony_db.create_recording
+    create_spy = AsyncMock(side_effect=orig_create)
+
+    with patch("app.routes.webhooks.get_livekit_client", return_value=lk), \
+         patch.object(telephony_db, "create_recording", create_spy):
+        r1, r2 = await asyncio.gather(
+            wh.process_verified_event(ev_room),
+            wh.process_verified_event(ev_part),
+        )
+
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    create_spy.assert_awaited_once()
+    lk.start_room_composite_egress.assert_awaited_once()
+    assert wh._ROOM_RECORDING_LOCKS == {}
+
+
+@pytest.mark.asyncio
+async def test_duplicate_egress_ended_event_id_runs_once():
+    from app.routes import webhooks as wh
+
+    wh._PROCESSED_WEBHOOK_IDS.clear()
+    rec_id = f"rec_dedupe_{uuid.uuid4().hex[:8]}"
+    egress_id = f"EG_dedupe_{uuid.uuid4().hex[:8]}"
+    room_name = f"sip-in-+918065355408_{uuid.uuid4().hex[:8]}"
+    await telephony_db.create_recording(
+        recording_id=rec_id,
+        room_name=room_name,
+        egress_id=egress_id,
+        direction="inbound",
+        caller_number="+918009128306",
+        callee_number="+918065355408",
+        did_number="+918065355408",
+        status="recording",
+    )
+
+    f0 = MagicMock(size=12345, filename="recordings/2026/11/27/inbound/dedupe.ogg")
+    egress_info = MagicMock(
+        egress_id=egress_id,
+        room_name=room_name,
+        status=api.EgressStatus.EGRESS_COMPLETE,
+        started_at=1_000_000_000,
+        ended_at=10_000_000_000,
+        file_results=[f0],
+        error=None,
+    )
+    ev = MagicMock(id=f"EV_DUP_{uuid.uuid4().hex[:8]}", event="egress_ended", egress_info=egress_info)
+
+    with patch("app.routes.webhooks.get_livekit_client", return_value=MagicMock()), \
+         patch.object(telephony_db, "update_recording", new=AsyncMock(return_value={})) as mock_upd, \
+         patch.object(telephony_db, "record_call_end", new=AsyncMock(return_value=None)), \
+         patch("app.routes.webhooks._background_convert_mp3", new=AsyncMock(return_value=None)) as mock_mp3, \
+         patch("app.routes.webhooks._background_transcribe", new=AsyncMock(return_value=None)) as mock_tx:
+        r1 = await wh.process_verified_event(ev)
+        r2 = await wh.process_verified_event(ev)
+        import asyncio
+        await asyncio.sleep(0)
+
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    mock_upd.assert_awaited_once()
+    mock_mp3.assert_awaited_once_with(rec_id, "recordings/2026/11/27/inbound/dedupe.ogg")
+    mock_tx.assert_awaited_once_with(rec_id)
+
+
+@pytest.mark.asyncio
+async def test_egress_bot_participant_joined_skips_auto_recording():
+    from app.routes import webhooks as wh
+
+    wh._PROCESSED_WEBHOOK_IDS.clear()
+    room_mock = MagicMock()
+    room_mock.name = "sip-in-+918065355408_egressbot"
+    ev = MagicMock(
+        id=f"EV_EG_{uuid.uuid4().hex[:8]}",
+        event="participant_joined",
+        room=room_mock,
+        participant=MagicMock(identity="EG_abc123"),
+    )
+
+    with patch("app.routes.webhooks.auto_start_room_recording", new=AsyncMock(return_value=None)) as mock_auto:
+        resp = await wh.process_verified_event(ev)
+
+    assert resp.status_code == 200
+    mock_auto.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_transient_exception_evicts_event_id_and_allows_retry():
+    from app.routes import webhooks as wh
+
+    wh._PROCESSED_WEBHOOK_IDS.clear()
+    ev_id = f"EV_RETRY_{uuid.uuid4().hex[:8]}"
+    room_mock = MagicMock()
+    room_mock.name = "sip-in-+918065355408_retrytest"
+    ev = MagicMock(id=ev_id, event="room_started", room=room_mock)
+
+    with patch("app.routes.webhooks.get_livekit_client", return_value=MagicMock()), \
+         patch(
+             "app.routes.webhooks.auto_start_room_recording",
+             new=AsyncMock(side_effect=[RuntimeError("transient DB error"), "rec_retry_ok"]),
+         ) as mock_auto:
+        with pytest.raises(RuntimeError, match="transient DB error"):
+            await wh.process_verified_event(ev)
+
+        assert ev_id not in wh._PROCESSED_WEBHOOK_IDS
+        resp = await wh.process_verified_event(ev)
+
+    assert resp.status_code == 200
+    assert ev_id in wh._PROCESSED_WEBHOOK_IDS
+    assert mock_auto.await_count == 2
+
+
+
